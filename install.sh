@@ -1,18 +1,16 @@
 #!/bin/bash
-# Build Kickoff.app, install it to ~/Applications, schedule the 05:00 cleanup,
-# install Finder Quick Actions, and install the dsh-kickoff plugin for DeepSeek Harness Desktop.
+# Build Kickoff.app, install it to /Applications, and configure all Kickoff components.
+# Pass --build-only to stop after building and signing build/Kickoff.app.
 set -euo pipefail
 
 cd "$(dirname "$0")"
 APP_NAME="Kickoff"
 BUNDLE_ID="dev.kickoff.launcher"
-APP="$HOME/Applications/$APP_NAME.app"
-PLIST="$HOME/Library/LaunchAgents/$BUNDLE_ID.cleanup.plist"
-DSH_ROOT="${DSH_HOME:-$HOME/.dsh}"
-DSH_DESKTOP_PROFILE="$DSH_ROOT/profiles/desktop"
-DSH_DESKTOP_CLI="/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh"
-if [ ! -x "$DSH_DESKTOP_CLI" ]; then
-    DSH_DESKTOP_CLI="$HOME/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh"
+APP="/Applications/$APP_NAME.app"
+LEGACY_APP="$HOME/Applications/$APP_NAME.app"
+BUILD_ONLY=false
+if [ "${1:-}" = "--build-only" ]; then
+    BUILD_ONLY=true
 fi
 
 echo "==> Building"
@@ -35,6 +33,8 @@ done
 iconutil -c icns "$ICONSET" -o "$BUILD/Contents/Resources/AppIcon.icns"
 cp -R dsh-plugin "$BUILD/Contents/Resources/dsh-kickoff"
 cp Resources/FinderQuickAction.wflow "$BUILD/Contents/Resources/"
+cp uninstall.sh "$BUILD/Contents/Resources/uninstall.sh"
+chmod +x "$BUILD/Contents/Resources/uninstall.sh"
 
 cat > "$BUILD/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -46,8 +46,8 @@ cat > "$BUILD/Contents/Info.plist" <<EOF
     <key>CFBundleExecutable</key><string>$APP_NAME</string>
     <key>CFBundleIconFile</key><string>AppIcon</string>
     <key>CFBundlePackageType</key><string>APPL</string>
-    <key>CFBundleShortVersionString</key><string>1.5</string>
-    <key>CFBundleVersion</key><string>6</string>
+    <key>CFBundleShortVersionString</key><string>1.6</string>
+    <key>CFBundleVersion</key><string>7</string>
     <key>LSMinimumSystemVersion</key><string>13.0</string>
     <key>LSUIElement</key><true/>
 </dict>
@@ -55,74 +55,28 @@ cat > "$BUILD/Contents/Info.plist" <<EOF
 EOF
 codesign --force --sign - "$BUILD"
 
+if [ "$BUILD_ONLY" = true ]; then
+    echo "Built $BUILD"
+    exit 0
+fi
+
+if [ ! -w "/Applications" ]; then
+    echo "Cannot write to /Applications. Install with Kickoff.pkg or run with sudo." >&2
+    exit 1
+fi
+
 echo "==> Installing to $APP"
 pkill -x "$APP_NAME" 2>/dev/null || true
-mkdir -p "$HOME/Applications"
 rm -rf "$APP"
-cp -R "$BUILD" "$APP"
+ditto "$BUILD" "$APP"
+xattr -dr com.apple.quarantine "$APP" 2>/dev/null || true
 
-echo "==> Installing Finder Quick Actions"
-"$APP/Contents/MacOS/$APP_NAME" --install-finder-actions
+echo "==> Setting up Finder Quick Actions, daily cleanup, and DeepSeek Harness plugin"
+"$APP/Contents/MacOS/$APP_NAME" --setup
 
-echo "==> Scheduling daily cleanup at 05:00"
-mkdir -p "$HOME/Library/LaunchAgents"
-cat > "$PLIST" <<EOF
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-    <key>Label</key><string>$BUNDLE_ID.cleanup</string>
-    <key>ProgramArguments</key>
-    <array>
-        <string>$APP/Contents/MacOS/$APP_NAME</string>
-        <string>--cleanup</string>
-    </array>
-    <key>StartCalendarInterval</key>
-    <dict>
-        <key>Hour</key><integer>5</integer>
-        <key>Minute</key><integer>0</integer>
-    </dict>
-    <key>StandardOutPath</key><string>/tmp/$APP_NAME-cleanup.log</string>
-    <key>StandardErrorPath</key><string>/tmp/$APP_NAME-cleanup.log</string>
-</dict>
-</plist>
-EOF
-launchctl bootout "gui/$(id -u)" "$PLIST" 2>/dev/null || true
-launchctl bootstrap "gui/$(id -u)" "$PLIST"
-
-# Retire the plugin copied into the Web profile by earlier Kickoff installers.
-LEGACY_WEB_PROFILE="$DSH_ROOT/profiles/web"
-if [ -f "$LEGACY_WEB_PROFILE/package.json" ] && command -v node >/dev/null; then
-    node - "$LEGACY_WEB_PROFILE" <<'JS'
-const fs = require('node:fs')
-const { join } = require('node:path')
-const profile = process.argv[2]
-const file = join(profile, 'package.json')
-const pkg = JSON.parse(fs.readFileSync(file, 'utf8'))
-const bundles = pkg.dsh?.profile?.bundles
-if (Array.isArray(bundles) && bundles.includes('dsh-kickoff')) {
-    pkg.dsh.profile.bundles = bundles.filter(name => name !== 'dsh-kickoff')
-    const temporary = file + '.kickoff-' + process.pid
-    fs.writeFileSync(temporary, JSON.stringify(pkg, null, 2) + '\n', { mode: fs.statSync(file).mode & 0o777 })
-    fs.renameSync(temporary, file)
-    console.log('==> Disabled the legacy Kickoff plugin in the Web profile')
-}
-if (!pkg.dependencies?.['dsh-kickoff']) {
-    fs.rmSync(join(profile, 'node_modules/dsh-kickoff'), { recursive: true, force: true })
-}
-JS
-fi
-rm -f "$DSH_ROOT/kickoff-web-url"
-
-if [ -x "$DSH_DESKTOP_CLI" ] && [ -f "$DSH_DESKTOP_PROFILE/package.json" ]; then
-    echo "==> Installing the dsh-kickoff plugin for DeepSeek Harness Desktop"
-    if "$DSH_DESKTOP_CLI" plugin --profile desktop add --offline --ignore-scripts "link:$APP/Contents/Resources/dsh-kickoff"; then
-        echo "    Reopen DeepSeek Harness to load the plugin."
-    else
-        echo "    Desktop plugin setup failed. Quit DeepSeek Harness and rerun ./install.sh." >&2
-    fi
-else
-    echo "==> Open and quit DeepSeek Harness Desktop once, then rerun ./install.sh to enable its shortcut."
+if [ -d "$LEGACY_APP" ] && [ "$LEGACY_APP" != "$APP" ]; then
+    echo "==> Removing legacy app at $LEGACY_APP"
+    rm -rf "$LEGACY_APP"
 fi
 
 echo "==> Launching"

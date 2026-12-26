@@ -4,12 +4,15 @@
 //   Kickoff --cleanup             move stale temp folders to the Trash (run by launchd at 05:00)
 //   Kickoff --open-in NAME PATH…    open Finder items in a desktop app
 //   Kickoff --install-finder-actions / --uninstall-finder-actions
+//   Kickoff --setup / --uninstall-all
 
 import Cocoa
 import Carbon.HIToolbox
 import CryptoKit
 import ServiceManagement
 
+let bundleID = "dev.kickoff.launcher"
+let cleanupAgentLabel = "dev.kickoff.launcher.cleanup"
 let tempPrefix = "tmp-"
 let baseDirKey = "BaseDirectory"
 let vscodeBundleID = "com.microsoft.VSCode"
@@ -120,6 +123,54 @@ func cleanupTempFolders(all: Bool = false) {
             print("Failed to trash \(url.path): \(error)")
         }
     }
+}
+
+func runTool(_ path: String, arguments: [String]) -> Int32 {
+    let process = Process()
+    process.executableURL = URL(fileURLWithPath: path)
+    process.arguments = arguments
+    process.standardInput = FileHandle.nullDevice
+    process.standardOutput = FileHandle.nullDevice
+    process.standardError = FileHandle.nullDevice
+    do {
+        try process.run()
+        process.waitUntilExit()
+        return process.terminationStatus
+    } catch {
+        return -1
+    }
+}
+
+func cleanupAgentPlistURL(home: URL = FileManager.default.homeDirectoryForCurrentUser) -> URL {
+    home.appendingPathComponent("Library/LaunchAgents/\(cleanupAgentLabel).plist")
+}
+
+func installCleanupAgent(executable: URL = Bundle.main.executableURL!) throws {
+    guard !executable.path.contains("/AppTranslocation/") else { return }
+    let plistURL = cleanupAgentPlistURL()
+    let plist: [String: Any] = [
+        "Label": cleanupAgentLabel,
+        "ProgramArguments": [executable.path, "--cleanup"],
+        "StartCalendarInterval": ["Hour": 5, "Minute": 0],
+        "StandardOutPath": "/tmp/Kickoff-cleanup.log",
+        "StandardErrorPath": "/tmp/Kickoff-cleanup.log",
+    ]
+    let data = try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
+    let domain = "gui/\(getuid())"
+    if (try? Data(contentsOf: plistURL)) == data,
+       runTool("/bin/launchctl", arguments: ["print", "\(domain)/\(cleanupAgentLabel)"]) == 0 {
+        return
+    }
+    try FileManager.default.createDirectory(at: plistURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+    try data.write(to: plistURL, options: .atomic)
+    _ = runTool("/bin/launchctl", arguments: ["bootout", domain, plistURL.path])
+    _ = runTool("/bin/launchctl", arguments: ["bootstrap", domain, plistURL.path])
+}
+
+func uninstallCleanupAgent() {
+    let plistURL = cleanupAgentPlistURL()
+    _ = runTool("/bin/launchctl", arguments: ["bootout", "gui/\(getuid())", plistURL.path])
+    try? FileManager.default.removeItem(at: plistURL)
 }
 
 // MARK: - Global hotkey (Carbon; needs no Accessibility permission)
@@ -317,6 +368,147 @@ func showOpenError(_ opener: Opener, _ message: String) {
     alert.messageText = "Couldn't open \(opener.name)"
     alert.informativeText = message
     alert.runModal()
+}
+
+/// Manages the optional dsh-kickoff plugin link for DeepSeek Harness Desktop.
+enum DeepSeekPluginSetup {
+    enum Status {
+        case installed
+        case skipped(String)
+        case failed(String)
+    }
+
+    static func dshRoot(home: URL = FileManager.default.homeDirectoryForCurrentUser) -> URL {
+        if let custom = ProcessInfo.processInfo.environment["DSH_HOME"], !custom.isEmpty {
+            return URL(fileURLWithPath: custom, isDirectory: true)
+        }
+        return home.appendingPathComponent(".dsh", isDirectory: true)
+    }
+
+    static func dshDesktopCLI(home: URL = FileManager.default.homeDirectoryForCurrentUser) -> URL? {
+        let candidates = [
+            URL(fileURLWithPath: "/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh"),
+            home.appendingPathComponent("Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh"),
+        ]
+        return candidates.first { FileManager.default.isExecutableFile(atPath: $0.path) }
+    }
+
+    static func bundledPluginURL() -> URL? {
+        guard let url = Bundle.main.resourceURL?.appendingPathComponent("dsh-kickoff", isDirectory: true) else {
+            return nil
+        }
+        var isDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir), isDir.boolValue else {
+            return nil
+        }
+        return url
+    }
+
+    static func desktopProfileURL() -> URL {
+        dshRoot().appendingPathComponent("profiles/desktop", isDirectory: true)
+    }
+
+    static func isLinkedToCurrentBundle() -> Bool {
+        guard let plugin = bundledPluginURL() else { return false }
+        let linkURL = desktopProfileURL().appendingPathComponent("node_modules/dsh-kickoff")
+        var isDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: linkURL.path, isDirectory: &isDir) else { return false }
+        let resolvedLink = linkURL.resolvingSymlinksInPath().standardizedFileURL
+        let resolvedPlugin = plugin.resolvingSymlinksInPath().standardizedFileURL
+        return resolvedLink.path == resolvedPlugin.path
+    }
+
+    static func canOfferMenuInstall() -> Bool {
+        let packageJSON = desktopProfileURL().appendingPathComponent("package.json")
+        return dshDesktopCLI() != nil
+            && FileManager.default.fileExists(atPath: packageJSON.path)
+            && bundledPluginURL() != nil
+            && !isLinkedToCurrentBundle()
+    }
+
+    static func retireLegacyWebPlugin() {
+        let fm = FileManager.default
+        let root = dshRoot()
+        let webProfile = root.appendingPathComponent("profiles/web", isDirectory: true)
+        let pkgURL = webProfile.appendingPathComponent("package.json")
+        if let data = try? Data(contentsOf: pkgURL),
+           var pkg = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
+            if var dsh = pkg["dsh"] as? [String: Any],
+               var profile = dsh["profile"] as? [String: Any],
+               let bundles = profile["bundles"] as? [String],
+               bundles.contains("dsh-kickoff") {
+                profile["bundles"] = bundles.filter { $0 != "dsh-kickoff" }
+                dsh["profile"] = profile
+                pkg["dsh"] = dsh
+                if let out = try? JSONSerialization.data(withJSONObject: pkg, options: [.prettyPrinted, .sortedKeys]) {
+                    var withNewline = out
+                    withNewline.append(0x0A)
+                    try? withNewline.write(to: pkgURL, options: .atomic)
+                }
+            }
+            let deps = pkg["dependencies"] as? [String: Any]
+            if deps?["dsh-kickoff"] == nil {
+                try? fm.removeItem(at: webProfile.appendingPathComponent("node_modules/dsh-kickoff"))
+            }
+        }
+        try? fm.removeItem(at: root.appendingPathComponent("kickoff-web-url"))
+    }
+
+    static func install() -> Status {
+        retireLegacyWebPlugin()
+        guard let plugin = bundledPluginURL() else {
+            return .failed("Bundled dsh-kickoff plugin is missing.")
+        }
+        let fm = FileManager.default
+        let profile = desktopProfileURL()
+        let pkgURL = profile.appendingPathComponent("package.json")
+        guard let cli = dshDesktopCLI(), fm.fileExists(atPath: pkgURL.path) else {
+            return .skipped("Open and quit DeepSeek Harness Desktop once, then use Install DeepSeek Harness Plugin in Kickoff's menu.")
+        }
+        let linkSpec = "link:\(plugin.path)"
+        if runTool(cli.path, arguments: ["plugin", "--profile", "desktop", "add", "--offline", "--ignore-scripts", linkSpec]) == 0 {
+            return .installed
+        }
+        // Fallback migration when an unrelated dependency blocks offline pnpm.
+        if let data = try? Data(contentsOf: pkgURL),
+           var pkg = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+           var deps = pkg["dependencies"] as? [String: Any],
+           let existing = deps["dsh-kickoff"] as? String,
+           existing.hasPrefix("link:"),
+           existing.hasSuffix("Kickoff.app/Contents/Resources/dsh-kickoff") {
+            do {
+                deps["dsh-kickoff"] = linkSpec
+                pkg["dependencies"] = deps
+                var out = try JSONSerialization.data(withJSONObject: pkg, options: [.prettyPrinted, .sortedKeys])
+                out.append(0x0A)
+                try out.write(to: pkgURL, options: .atomic)
+                let nodeModules = profile.appendingPathComponent("node_modules", isDirectory: true)
+                try fm.createDirectory(at: nodeModules, withIntermediateDirectories: true)
+                let symlink = nodeModules.appendingPathComponent("dsh-kickoff")
+                try? fm.removeItem(at: symlink)
+                try fm.createSymbolicLink(at: symlink, withDestinationURL: plugin)
+                return .installed
+            } catch {
+                return .failed("Desktop plugin migration failed: \(error.localizedDescription)")
+            }
+        }
+        return .failed("Desktop plugin setup failed. Quit DeepSeek Harness and try again.")
+    }
+
+    static func uninstall() {
+        guard let plugin = bundledPluginURL() else { return }
+        let linkURL = desktopProfileURL().appendingPathComponent("node_modules/dsh-kickoff")
+        guard isLinkedToCurrentBundle() else { return }
+        if let cli = dshDesktopCLI(),
+           runTool(cli.path, arguments: ["plugin", "--profile", "desktop", "remove", "--offline", "dsh-kickoff"]) == 0 {
+            return
+        }
+        let dest = linkURL.resolvingSymlinksInPath().standardizedFileURL
+        let expected = plugin.resolvingSymlinksInPath().standardizedFileURL
+        if dest.path == expected.path {
+            try? FileManager.default.removeItem(at: linkURL)
+        }
+    }
 }
 
 /// The Desktop plugin reads and acknowledges these requests through its authenticated host.
@@ -561,6 +753,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var newTaskItems: [Opener: NSMenuItem] = [:]
     private var shortcutItems: [Opener: NSMenuItem] = [:]
     private var loginItem: NSMenuItem!
+    private var dshPluginItem: NSMenuItem!
     private var baseItem: NSMenuItem!
     private var recentItem: NSMenuItem!
     private let finderQuickActions = FinderQuickActions()
@@ -591,6 +784,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         menu.addItem(withTitle: "Trash All Temp Folders Now", action: #selector(cleanupNow), keyEquivalent: "")
         loginItem = menu.addItem(withTitle: "Launch at Login", action: #selector(toggleLogin), keyEquivalent: "")
+        dshPluginItem = menu.addItem(withTitle: "Install DeepSeek Harness Plugin", action: #selector(installDeepSeekPluginFromMenu), keyEquivalent: "")
+        dshPluginItem.isHidden = true
         menu.addItem(.separator())
         menu.addItem(withTitle: "Quit", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         menu.delegate = self
@@ -604,6 +799,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             try finderQuickActions.installDefaults()
         } catch {
             showFinderActionError(error)
+        }
+        DispatchQueue.global(qos: .utility).async {
+            try? installCleanupAgent()
         }
     }
 
@@ -842,6 +1040,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             NSAlert(error: error).runModal()
         }
     }
+
+    @objc func installDeepSeekPluginFromMenu() {
+        DispatchQueue.global(qos: .userInitiated).async {
+            let status = DeepSeekPluginSetup.install()
+            DispatchQueue.main.async {
+                NSApp.activate(ignoringOtherApps: true)
+                let alert = NSAlert()
+                switch status {
+                case .installed:
+                    alert.messageText = "DeepSeek Harness Plugin Installed"
+                    alert.informativeText = "Reopen DeepSeek Harness to load the plugin."
+                case .skipped(let message):
+                    alert.messageText = "DeepSeek Harness Plugin Skipped"
+                    alert.informativeText = message
+                case .failed(let message):
+                    alert.messageText = "Couldn't Install DeepSeek Harness Plugin"
+                    alert.informativeText = message
+                }
+                alert.runModal()
+            }
+        }
+    }
 }
 
 extension AppDelegate: NSMenuDelegate {
@@ -852,6 +1072,7 @@ extension AppDelegate: NSMenuDelegate {
         baseItem.title = "Folder: " + (baseDirectory().map { ($0.path as NSString).abbreviatingWithTildeInPath } ?? "(not set)")
         baseItem.isEnabled = baseDirectory() != nil
         loginItem.state = SMAppService.mainApp.status == .enabled ? .on : .off
+        dshPluginItem.isHidden = !DeepSeekPluginSetup.canOfferMenuInstall()
 
         for opener in Opener.allCases {
             let shortcut = Shortcut.saved(for: opener)
@@ -916,15 +1137,43 @@ if let command = arguments.first {
         do {
             let finderQuickActions = FinderQuickActions()
             if command == "--install-finder-actions" {
-                try finderQuickActions.installDefaults()
+                try finderQuickActions.installDefaults(forceEnableInPBS: true, synchronousRefresh: true)
             } else {
-                try finderQuickActions.uninstall()
+                try finderQuickActions.uninstall(synchronousRefresh: true)
             }
             exit(0)
         } catch {
             fputs("Couldn't update Finder Quick Actions: \(error.localizedDescription)\n", stderr)
             exit(1)
         }
+    case "--setup":
+        do {
+            try FinderQuickActions().installDefaults(forceEnableInPBS: true, synchronousRefresh: true)
+            if let executable = Bundle.main.executableURL {
+                try installCleanupAgent(executable: executable)
+            }
+        } catch {
+            fputs("Setup failed: \(error.localizedDescription)\n", stderr)
+            exit(1)
+        }
+        switch DeepSeekPluginSetup.install() {
+        case .installed:
+            print("DeepSeek Harness plugin installed. Reopen DeepSeek Harness to load it.")
+        case .skipped(let message):
+            print(message)
+        case .failed(let message):
+            fputs("\(message)\n", stderr)
+        }
+        exit(0)
+    case "--uninstall-all":
+        try? FinderQuickActions().uninstall(synchronousRefresh: true)
+        uninstallCleanupAgent()
+        DeepSeekPluginSetup.uninstall()
+        let support = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/\(bundleID)/DeepSeek", isDirectory: true)
+        try? FileManager.default.removeItem(at: support)
+        UserDefaults.standard.removePersistentDomain(forName: bundleID)
+        exit(0)
     default:
         break
     }

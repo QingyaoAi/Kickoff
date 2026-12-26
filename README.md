@@ -32,7 +32,7 @@ Right-click a folder in Finder and open **Quick Actions** to choose **Open in VS
 
 Open **Kickoff → Finder Quick Actions** to install or remove each workflow. A checkmark means Kickoff has installed it. If a checked workflow is hidden in Finder, open **Finder Extension Settings…** from the same menu and enable the action under **Finder** in System Settings.
 
-The installer and the prebuilt app set up all four actions by default. Kickoff remembers the actions you remove across updates. Recognized earlier workflows are backed up under `~/Library/Application Support/dev.kickoff.launcher/Finder Quick Action Backups`. Other workflows with the same names appear as **Installed Outside Kickoff**.
+The installer package and the app set up all four actions by default and enable them in Finder. Kickoff remembers the actions you remove across updates. Recognized earlier workflows are backed up under `~/Library/Application Support/dev.kickoff.launcher/Finder Quick Action Backups`. Other workflows with the same names appear as **Installed Outside Kickoff**.
 
 ## Temp folder cleanup
 
@@ -49,19 +49,18 @@ A launchd job runs `Kickoff --cleanup` every day at 05:00. The job moves `tmp-*`
 
 ## Install
 
-**Prebuilt (no Xcode needed)**
+**Installer (recommended, no Xcode needed)**
 
-Download `Kickoff.zip`, unzip it, and move `Kickoff.app` to `~/Applications`. The app is ad-hoc signed, so run `xattr -cr ~/Applications/Kickoff.app` once before opening it. [Latest release](https://github.com/QingyaoAi/Kickoff/releases/latest)
+Download `Kickoff.pkg` from the [Latest release](https://github.com/QingyaoAi/Kickoff/releases/latest) and run it. Because the package is unsigned, Right-click (Control-click) `Kickoff.pkg` → **Open** (or allow it under **System Settings → Privacy & Security → Open Anyway**).
 
-To enable the DeepSeek shortcut, install the bundled plugin while DeepSeek Harness is closed.
+The installer sets up everything automatically:
+- Installs `Kickoff.app` to `/Applications` (universal binary for Apple Silicon and Intel, macOS 13+).
+- Installs and enables all four Finder Quick Actions (**Open in VS Code**, **Open in DeepSeek App**, **Open in ChatGPT (Codex)**, and **Open in Antigravity**) and refreshes macOS Services (`pbs`).
+- Registers the daily 05:00 temp folder cleanup job.
+- Links the bundled `dsh-kickoff` plugin if DeepSeek Harness Desktop has already been opened once (otherwise open and quit DeepSeek Harness once, then choose **Install DeepSeek Harness Plugin** from Kickoff's menu).
+- Launches Kickoff.
 
-```bash
-"/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh" \
-  plugin --profile desktop add --offline --ignore-scripts \
-  "link:$HOME/Applications/Kickoff.app/Contents/Resources/dsh-kickoff"
-```
-
-Use the source installer below to register the 05:00 cleanup job.
+If you are upgrading from an earlier copy in `~/Applications/Kickoff.app`, the installer migrates the Quick Actions, cleanup job, and plugin link to `/Applications/Kickoff.app` and removes the old copy.
 
 **From source**
 
@@ -70,10 +69,11 @@ Requirements are macOS 13 or later and the Xcode Command Line Tools (run `xcode-
 ```bash
 git clone https://github.com/QingyaoAi/Kickoff.git
 cd Kickoff
-./install.sh     # install Kickoff, the Finder actions, the 05:00 cleanup, and the dsh plugin
+./install.sh     # build, install to /Applications, and set up all Kickoff components
+./package.sh     # build the distributable build/Kickoff.pkg installer
 ```
 
-To update, pull and run `./install.sh` again. To remove everything, run `./uninstall.sh`. It removes the app, Kickoff-managed Finder actions, the cleanup job, settings, and the dsh plugin. It keeps your task folders and workflow backups.
+To update, pull and run `./install.sh` again (or install the newest `Kickoff.pkg`). To remove everything, run `/Applications/Kickoff.app/Contents/Resources/uninstall.sh` (or `./uninstall.sh` from a clone). It removes the app, Kickoff-managed Finder actions, the cleanup job, settings, and the dsh plugin. It keeps your task folders and workflow backups.
 
 To start the app at login, turn on **Launch at Login** in the menu.
 
