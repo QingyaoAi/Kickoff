@@ -1,6 +1,6 @@
 #!/bin/bash
 # Build Kickoff.app, install it to ~/Applications, schedule the 05:00 cleanup,
-# and install the dsh-kickoff plugin for DeepSeek Harness Desktop.
+# install Finder Quick Actions, and install the dsh-kickoff plugin for DeepSeek Harness Desktop.
 set -euo pipefail
 
 cd "$(dirname "$0")"
@@ -22,7 +22,7 @@ mkdir -p "$BUILD/Contents/MacOS"
 for ARCH in arm64 x86_64; do   # universal binary: Apple Silicon + Intel
     swiftc -O -swift-version 5 -target "$ARCH-apple-macos13.0" \
         -framework Cocoa -framework Carbon -framework ServiceManagement \
-        Sources/main.swift -o "build/$APP_NAME-$ARCH"
+        Sources/*.swift -o "build/$APP_NAME-$ARCH"
 done
 lipo -create "build/$APP_NAME-arm64" "build/$APP_NAME-x86_64" -output "$BUILD/Contents/MacOS/$APP_NAME"
 
@@ -34,6 +34,7 @@ for SIZE in 16 32 128 256 512; do
 done
 iconutil -c icns "$ICONSET" -o "$BUILD/Contents/Resources/AppIcon.icns"
 cp -R dsh-plugin "$BUILD/Contents/Resources/dsh-kickoff"
+cp Resources/FinderQuickAction.wflow "$BUILD/Contents/Resources/"
 
 cat > "$BUILD/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -45,8 +46,8 @@ cat > "$BUILD/Contents/Info.plist" <<EOF
     <key>CFBundleExecutable</key><string>$APP_NAME</string>
     <key>CFBundleIconFile</key><string>AppIcon</string>
     <key>CFBundlePackageType</key><string>APPL</string>
-    <key>CFBundleShortVersionString</key><string>1.4</string>
-    <key>CFBundleVersion</key><string>5</string>
+    <key>CFBundleShortVersionString</key><string>1.5</string>
+    <key>CFBundleVersion</key><string>6</string>
     <key>LSMinimumSystemVersion</key><string>13.0</string>
     <key>LSUIElement</key><true/>
 </dict>
@@ -59,6 +60,9 @@ pkill -x "$APP_NAME" 2>/dev/null || true
 mkdir -p "$HOME/Applications"
 rm -rf "$APP"
 cp -R "$BUILD" "$APP"
+
+echo "==> Installing Finder Quick Actions"
+"$APP/Contents/MacOS/$APP_NAME" --install-finder-actions
 
 echo "==> Scheduling daily cleanup at 05:00"
 mkdir -p "$HOME/Library/LaunchAgents"
@@ -123,4 +127,4 @@ fi
 
 echo "==> Launching"
 open "$APP"
-echo "Done. Default shortcuts are ⌃⌥⌘T for VS Code, ⌥D for DeepSeek Harness, and ⌥C for Codex."
+echo "Done. Default shortcuts are ⌃⌥⌘T for VS Code, ⌥D for DeepSeek Harness, ⌥C for Codex, and ⌥A for Antigravity."

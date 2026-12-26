@@ -2,9 +2,12 @@
 //
 //   Kickoff                       run as menu bar app (shortcuts configurable in the menu)
 //   Kickoff --cleanup             move stale temp folders to the Trash (run by launchd at 05:00)
+//   Kickoff --open-in NAME PATH…    open Finder items in a desktop app
+//   Kickoff --install-finder-actions / --uninstall-finder-actions
 
 import Cocoa
 import Carbon.HIToolbox
+import CryptoKit
 import ServiceManagement
 
 let tempPrefix = "tmp-"
@@ -12,18 +15,20 @@ let baseDirKey = "BaseDirectory"
 let vscodeBundleID = "com.microsoft.VSCode"
 let deepseekBundleID = "com.deepseek.dsh"
 let codexBundleID = "com.openai.codex"
+let antigravityBundleID = "com.google.antigravity"
 let recentKey = "RecentFolders"
 let recentLimit = 8
 
 /// Where a task folder opens. Each target has its own global shortcut.
 enum Opener: UInt32, CaseIterable {
-    case vscode = 1, deepseek = 3, codex = 4 // also the Carbon hot key id
+    case vscode = 1, deepseek = 3, codex = 4, antigravity = 5 // also the Carbon hot key id
 
     var name: String {
         switch self {
         case .vscode: return "VS Code"
         case .deepseek: return "DeepSeek Harness"
         case .codex: return "Codex"
+        case .antigravity: return "Antigravity"
         }
     }
 
@@ -32,6 +37,7 @@ enum Opener: UInt32, CaseIterable {
         case .vscode: return Shortcut(keyCode: kVK_ANSI_T, modifiers: controlKey | optionKey | cmdKey)
         case .deepseek: return Shortcut(keyCode: kVK_ANSI_D, modifiers: optionKey)
         case .codex: return Shortcut(keyCode: kVK_ANSI_C, modifiers: optionKey)
+        case .antigravity: return Shortcut(keyCode: kVK_ANSI_A, modifiers: optionKey)
         }
     }
 
@@ -40,6 +46,7 @@ enum Opener: UInt32, CaseIterable {
         case .vscode: return "HotKey"
         case .deepseek: return "DeepSeekHotKey"
         case .codex: return "CodexHotKey"
+        case .antigravity: return "AntigravityHotKey"
         }
     }
 }
@@ -313,9 +320,9 @@ func showOpenError(_ opener: Opener, _ message: String) {
 }
 
 /// The Desktop plugin reads and acknowledges these requests through its authenticated host.
-func openInDeepSeek(_ folder: URL) {
+func openInDeepSeek(_ folder: URL, completion: @escaping (String?) -> Void) {
     guard let app = NSWorkspace.shared.urlForApplication(withBundleIdentifier: deepseekBundleID) else {
-        return showOpenError(.deepseek, "Install DeepSeek Harness Desktop and try again.")
+        return completion("Install DeepSeek Harness Desktop and try again.")
     }
     let fm = FileManager.default
     let requests = fm.homeDirectoryForCurrentUser
@@ -326,26 +333,34 @@ func openInDeepSeek(_ folder: URL) {
         try fm.createDirectory(at: requests, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         try Data(folder.path.utf8).write(to: request, options: .atomic)
     } catch {
-        return showOpenError(.deepseek, error.localizedDescription)
+        return completion(error.localizedDescription)
     }
 
+    let deadline = DispatchTime.now() + 60
+    func checkAcknowledgement() {
+        guard fm.fileExists(atPath: request.path) else { return completion(nil) }
+        guard DispatchTime.now() < deadline else {
+            try? fm.removeItem(at: request)
+            return completion("DeepSeek Harness didn't open the folder. Check that the dsh-kickoff plugin is installed and enabled, then reopen the app and try again.")
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.75) { checkAcknowledgement() }
+    }
     NSWorkspace.shared.open([URL(string: "dsh://open")!], withApplicationAt: app,
                             configuration: NSWorkspace.OpenConfiguration()) { _, error in
-        guard let error else { return }
         DispatchQueue.main.async {
-            guard (try? fm.removeItem(at: request)) != nil else { return }
-            showOpenError(.deepseek, error.localizedDescription)
+            if let error {
+                try? fm.removeItem(at: request)
+                completion(error.localizedDescription)
+            } else {
+                checkAcknowledgement()
+            }
         }
-    }
-    DispatchQueue.main.asyncAfter(deadline: .now() + 60) {
-        guard (try? fm.removeItem(at: request)) != nil else { return }
-        showOpenError(.deepseek, "DeepSeek Harness didn't open the folder. Check that the dsh-kickoff plugin is installed and enabled, then reopen the app and try again.")
     }
 }
 
-func openInCodex(_ folder: URL) {
+func openInCodex(_ folder: URL, completion: @escaping (String?) -> Void) {
     guard let app = NSWorkspace.shared.urlForApplication(withBundleIdentifier: codexBundleID) else {
-        return showOpenError(.codex, "Install the Codex desktop app and try again.")
+        return completion("Install the Codex desktop app and try again.")
     }
     let cli = app.appendingPathComponent("Contents/Resources/codex-cli/bin/codex")
     let process = Process()
@@ -359,15 +374,181 @@ func openInCodex(_ folder: URL) {
     process.currentDirectoryURL = folder
     process.standardInput = FileHandle.nullDevice
     process.terminationHandler = { process in
-        guard process.terminationStatus != 0 else { return }
         DispatchQueue.main.async {
-            showOpenError(.codex, "The codex app command exited with status \(process.terminationStatus). Check that the Codex CLI is installed and up to date.")
+            let status = process.terminationStatus
+            completion(status == 0 ? nil : "The codex app command exited with status \(status). Check that the Codex CLI is installed and up to date.")
         }
     }
     do {
         try process.run()
     } catch {
-        showOpenError(.codex, error.localizedDescription)
+        completion(error.localizedDescription)
+    }
+}
+
+/// Antigravity watches its local project directory and opens projects by ID.
+func antigravityProjectLink(for folder: URL, in projects: URL) throws -> URL {
+    let canonicalFolder = folder.resolvingSymlinksInPath().standardizedFileURL
+    let digest = SHA256.hash(data: Data(canonicalFolder.path.utf8))
+    let id = "kickoff-" + digest.map { String(format: "%02x", $0) }.joined()
+    let file = projects.appendingPathComponent(id + ".json")
+    let fm = FileManager.default
+    if !fm.fileExists(atPath: file.path) {
+        let project: [String: Any] = [
+            "id": id,
+            "name": folder.lastPathComponent,
+            "projectResources": ["resources": [["folderUri": canonicalFolder.absoluteString]]],
+        ]
+        let data = try JSONSerialization.data(withJSONObject: project, options: [.prettyPrinted, .sortedKeys])
+        try fm.createDirectory(at: projects, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        try data.write(to: file, options: .atomic)
+    }
+    return URL(string: "antigravity://open?project=\(id)")!
+}
+
+private enum AntigravityLogState: Equatable {
+    case waitingForNewSession, booting, authValid, rendererReady
+}
+
+private var antigravityColdLaunchToken: UInt64 = 0
+private var antigravityColdLaunchActive = false
+private var antigravityColdLaunchBaselineFirstLine: String?
+
+private func firstLogLine(at url: URL) -> String? {
+    guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
+    defer { try? handle.close() }
+    guard let data = try? handle.read(upToCount: 512), !data.isEmpty else { return nil }
+    let lineData = data.firstIndex(of: 0x0A).map { data[..<$0] } ?? data
+    return String(decoding: lineData, as: UTF8.self)
+}
+
+private func antigravityLogState(at url: URL, previousFirstLine: String?) -> AntigravityLogState {
+    guard let firstLine = firstLogLine(at: url), !firstLine.isEmpty, firstLine != previousFirstLine else {
+        return .waitingForNewSession
+    }
+    guard let handle = try? FileHandle(forReadingFrom: url) else { return .waitingForNewSession }
+    defer { try? handle.close() }
+    guard let data = try? handle.read(upToCount: 262_144), !data.isEmpty else { return .waitingForNewSession }
+    let text = String(decoding: data, as: UTF8.self)
+    if text.split(separator: "\n").contains(where: { $0.contains("client=\"hub-renderer\"") && $0.contains("connected") }) {
+        return .rendererReady
+    }
+    if text.contains("rpc=get_auth_status valid=true") {
+        return .authValid
+    }
+    return .booting
+}
+
+func openInAntigravity(_ folder: URL, completion: @escaping (String?) -> Void) {
+    let workspace = NSWorkspace.shared
+    guard let app = workspace.urlForApplication(withBundleIdentifier: antigravityBundleID) else {
+        return completion("Install the Antigravity desktop app and try again.")
+    }
+    let fm = FileManager.default
+    let home = fm.homeDirectoryForCurrentUser
+    let projects = home.appendingPathComponent(".gemini/config/projects", isDirectory: true)
+    let link: URL
+    do {
+        link = try antigravityProjectLink(for: folder, in: projects)
+    } catch {
+        return completion(error.localizedDescription)
+    }
+
+    func sendDeepLink() {
+        workspace.open([link], withApplicationAt: app, configuration: NSWorkspace.OpenConfiguration()) { _, error in
+            DispatchQueue.main.async { completion(error?.localizedDescription) }
+        }
+    }
+
+    let running = NSRunningApplication.runningApplications(withBundleIdentifier: antigravityBundleID)
+        .filter { !$0.isTerminated }
+    if !running.isEmpty && !antigravityColdLaunchActive {
+        return sendDeepLink()
+    }
+
+    // Launching Antigravity cold with an antigravity:// URL triggers a double-window race
+    // and can drop the deep link before auth completes; launch bare and send the link once ready.
+    antigravityColdLaunchToken += 1
+    let token = antigravityColdLaunchToken
+    let lsLog = home.appendingPathComponent("Library/Logs/Antigravity/language_server.log")
+    if !antigravityColdLaunchActive {
+        antigravityColdLaunchBaselineFirstLine = firstLogLine(at: lsLog)
+        antigravityColdLaunchActive = true
+    }
+    let baselineFirstLine = antigravityColdLaunchBaselineFirstLine
+
+    func finishColdLaunch() {
+        antigravityColdLaunchActive = false
+        antigravityColdLaunchBaselineFirstLine = nil
+    }
+
+    func waitForRenderer(runningApp: NSRunningApplication?) {
+        let deadline = DispatchTime.now() + 12.0
+        var authValidAt: DispatchTime?
+        func poll() {
+            guard antigravityColdLaunchToken == token else { return completion(nil) }
+            if runningApp?.isTerminated == true {
+                finishColdLaunch()
+                return completion(nil)
+            }
+            switch antigravityLogState(at: lsLog, previousFirstLine: baselineFirstLine) {
+            case .rendererReady:
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                    guard antigravityColdLaunchToken == token else { return completion(nil) }
+                    finishColdLaunch()
+                    sendDeepLink()
+                }
+                return
+            case .authValid:
+                let now = DispatchTime.now()
+                let since = authValidAt ?? now
+                authValidAt = since
+                if now >= since + 1.5 {
+                    finishColdLaunch()
+                    return sendDeepLink()
+                }
+            case .waitingForNewSession, .booting:
+                break
+            }
+            if DispatchTime.now() >= deadline {
+                finishColdLaunch()
+                return sendDeepLink()
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { poll() }
+        }
+        poll()
+    }
+
+    if running.isEmpty {
+        workspace.openApplication(at: app, configuration: NSWorkspace.OpenConfiguration()) { runningApp, error in
+            DispatchQueue.main.async {
+                guard antigravityColdLaunchToken == token else { return completion(nil) }
+                if let error {
+                    finishColdLaunch()
+                    return completion(error.localizedDescription)
+                }
+                waitForRenderer(runningApp: runningApp)
+            }
+        }
+    } else {
+        waitForRenderer(runningApp: running.first)
+    }
+}
+
+func openItem(_ item: URL, in opener: Opener, completion: @escaping (String?) -> Void) {
+    switch opener {
+    case .vscode:
+        let workspace = NSWorkspace.shared
+        guard let app = workspace.urlForApplication(withBundleIdentifier: vscodeBundleID) else {
+            workspace.activateFileViewerSelecting([item])
+            return completion(nil)
+        }
+        workspace.open([item], withApplicationAt: app, configuration: NSWorkspace.OpenConfiguration()) { _, error in
+            DispatchQueue.main.async { completion(error?.localizedDescription) }
+        }
+    case .deepseek: openInDeepSeek(item, completion: completion)
+    case .codex: openInCodex(item, completion: completion)
+    case .antigravity: openInAntigravity(item, completion: completion)
     }
 }
 
@@ -382,6 +563,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var loginItem: NSMenuItem!
     private var baseItem: NSMenuItem!
     private var recentItem: NSMenuItem!
+    private let finderQuickActions = FinderQuickActions()
+    private let finderMenu = NSMenu(title: "Finder Quick Actions")
 
     func applicationDidFinishLaunching(_ note: Notification) {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
@@ -395,6 +578,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         recentItem = menu.addItem(withTitle: "Recent Folders", action: nil, keyEquivalent: "")
         recentItem.submenu = NSMenu()
+        let finderItem = menu.addItem(withTitle: "Finder Quick Actions", action: nil, keyEquivalent: "")
+        finderItem.submenu = finderMenu
+        finderMenu.autoenablesItems = false
         menu.addItem(.separator())
         baseItem = menu.addItem(withTitle: "", action: #selector(revealBase), keyEquivalent: "")
         menu.addItem(withTitle: "Choose Agent Folder…", action: #selector(chooseBase), keyEquivalent: "")
@@ -414,6 +600,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             hotKeys[opener] = HotKey(id: opener.rawValue) { [weak self] in self?.newTask(opener) }
         }
         resumeHotKeys()
+        do {
+            try finderQuickActions.installDefaults()
+        } catch {
+            showFinderActionError(error)
+        }
     }
 
     /// Registers every shortcut that isn't registered, from the saved settings.
@@ -452,19 +643,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func open(_ folder: URL, in opener: Opener) {
         rememberRecent(folder)
-        switch opener {
-        case .vscode: openInVSCode(folder)
-        case .deepseek: openInDeepSeek(folder)
-        case .codex: openInCodex(folder)
+        openItem(folder, in: opener) { message in
+            if let message { showOpenError(opener, message) }
         }
-    }
-
-    private func openInVSCode(_ folder: URL) {
-        guard let app = NSWorkspace.shared.urlForApplication(withBundleIdentifier: vscodeBundleID) else {
-            NSWorkspace.shared.activateFileViewerSelecting([folder])
-            return
-        }
-        NSWorkspace.shared.open([folder], withApplicationAt: app, configuration: NSWorkspace.OpenConfiguration())
     }
 
     private func promptForBase() -> URL? {
@@ -500,6 +681,48 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             sub.addItem(.separator())
             sub.addItem(withTitle: "Clear Menu", action: #selector(clearRecent), keyEquivalent: "")
         }
+    }
+
+    private func refreshFinderMenu() {
+        finderMenu.removeAllItems()
+        for opener in Opener.allCases {
+            let status = finderQuickActions.status(for: opener)
+            let title = opener.finderActionName + (status == .external ? " (Installed Outside Kickoff)" : "")
+            let item = finderMenu.addItem(withTitle: title, action: #selector(toggleFinderAction(_:)), keyEquivalent: "")
+            item.tag = Int(opener.rawValue)
+            item.target = self
+            item.state = status == .managed ? .on : status == .absent ? .off : .mixed
+            item.isEnabled = status != .external
+        }
+        finderMenu.addItem(.separator())
+        let settings = finderMenu.addItem(withTitle: "Finder Extension Settings…", action: #selector(openFinderSettings), keyEquivalent: "")
+        settings.target = self
+    }
+
+    @objc func toggleFinderAction(_ sender: NSMenuItem) {
+        guard let opener = Opener(rawValue: UInt32(sender.tag)) else { return }
+        do {
+            try finderQuickActions.setInstalled(sender.state != .on, for: opener)
+        } catch {
+            showFinderActionError(error)
+        }
+    }
+
+    @objc func openFinderSettings() {
+        let pane: String
+        if #available(macOS 15, *) {
+            pane = "com.apple.LoginItems-Settings.extension"
+        } else {
+            pane = "com.apple.ExtensionsPreferences"
+        }
+        NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:" + pane)!)
+    }
+
+    private func showFinderActionError(_ error: Error) {
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert(error: error)
+        alert.messageText = "Couldn't update Finder Quick Actions"
+        alert.runModal()
     }
 
     @objc func chooseBase() { _ = promptForBase() }
@@ -625,6 +848,7 @@ extension AppDelegate: NSMenuDelegate {
     func menuWillOpen(_ menu: NSMenu) {
         guard menu === statusItem.menu else { return }
         refreshRecentMenu()
+        refreshFinderMenu()
         baseItem.title = "Folder: " + (baseDirectory().map { ($0.path as NSString).abbreviatingWithTildeInPath } ?? "(not set)")
         baseItem.isEnabled = baseDirectory() != nil
         loginItem.state = SMAppService.mainApp.status == .enabled ? .on : .off
@@ -642,9 +866,68 @@ extension AppDelegate: NSMenuDelegate {
 
 // MARK: - Entry point
 
-if CommandLine.arguments.contains("--cleanup") {
-    cleanupTempFolders()
-    exit(0)
+func runFinderOpen(_ arguments: ArraySlice<String>) -> Never {
+    guard let name = arguments.first,
+          let opener = Opener.allCases.first(where: { $0.finderActionName == name }),
+          arguments.count > 1 else {
+        fputs("Usage: Kickoff --open-in NAME PATH…\n", stderr)
+        exit(2)
+    }
+    let fileManager = FileManager.default
+    let paths = arguments.dropFirst()
+    var items: [URL] = []
+    for path in paths {
+        var isDirectory: ObjCBool = false
+        guard path.hasPrefix("/"), fileManager.fileExists(atPath: path, isDirectory: &isDirectory),
+              opener == .vscode || isDirectory.boolValue else {
+            fputs("Cannot open this Finder item in \(opener.name): \(path)\n", stderr)
+            exit(1)
+        }
+        items.append(URL(fileURLWithPath: path, isDirectory: isDirectory.boolValue))
+    }
+
+    var remaining = items.makeIterator()
+    func openNext() {
+        guard let item = remaining.next() else { exit(0) }
+        openItem(item, in: opener) { message in
+            if let message {
+                fputs("Couldn't open \(opener.name): \(message)\n", stderr)
+                exit(1)
+            }
+            DispatchQueue.main.async { openNext() }
+        }
+    }
+    let app = NSApplication.shared
+    app.setActivationPolicy(.prohibited)
+    DispatchQueue.main.async { openNext() }
+    app.run()
+    exit(1)
+}
+
+let arguments = CommandLine.arguments.dropFirst()
+if let command = arguments.first {
+    switch command {
+    case "--cleanup":
+        cleanupTempFolders()
+        exit(0)
+    case "--open-in":
+        runFinderOpen(arguments.dropFirst())
+    case "--install-finder-actions", "--uninstall-finder-actions":
+        do {
+            let finderQuickActions = FinderQuickActions()
+            if command == "--install-finder-actions" {
+                try finderQuickActions.installDefaults()
+            } else {
+                try finderQuickActions.uninstall()
+            }
+            exit(0)
+        } catch {
+            fputs("Couldn't update Finder Quick Actions: \(error.localizedDescription)\n", stderr)
+            exit(1)
+        }
+    default:
+        break
+    }
 }
 
 let app = NSApplication.shared

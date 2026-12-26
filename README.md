@@ -1,6 +1,6 @@
 # Kickoff
 
-A native Swift menu bar app (universal binary for Apple Silicon and Intel, macOS 13+, no Dock icon). It creates a task folder in your agent folder and opens it in VS Code, DeepSeek Harness Desktop, or Codex.
+A native Swift menu bar app (universal binary for Apple Silicon and Intel, macOS 13+, no Dock icon). It creates a task folder in your agent folder and opens it in VS Code, DeepSeek Harness Desktop, Codex, or Antigravity.
 
 ## Usage
 
@@ -9,6 +9,7 @@ A native Swift menu bar app (universal binary for Apple Silicon and Intel, macOS
 | **⌃⌥⌘T** | New Task in VS Code… |
 | **⌥D** | New Task in DeepSeek Harness… |
 | **⌥C** | New Task in Codex… |
+| **⌥A** | New Task in Antigravity… |
 
 - Press a shortcut or select the matching item from the 📁+ menu to open the task name prompt.
 - Type a task name and press Enter. The app creates `<agent folder>/<name>` and opens it. If a folder with that name already exists, the app opens it.
@@ -22,6 +23,16 @@ The first time you use it, the app asks you to choose the agent folder. To chang
 **DeepSeek Harness** opens the native desktop app and selects the task folder as its workspace. Open DeepSeek Harness once to initialize its profile, then quit it and install the `dsh-kickoff` plugin using either installation method below. The plugin loads when DeepSeek Harness next opens.
 
 **Codex** opens the desktop app with the task folder as its workspace using `codex app <folder>`. Kickoff uses the CLI bundled with the app when available and falls back to `codex` on your login shell's `PATH`.
+
+**Antigravity** opens the task folder as a local project in the standalone desktop app. Kickoff creates a project entry for the folder in `~/.gemini/config/projects` and opens it by ID. Opening the same folder again reuses that project.
+
+## Finder Quick Actions
+
+Right-click a folder in Finder and open **Quick Actions** to choose **Open in VS Code**, **Open in DeepSeek App**, **Open in ChatGPT (Codex)**, or **Open in Antigravity**. **Open in VS Code** also accepts files.
+
+Open **Kickoff → Finder Quick Actions** to install or remove each workflow. A checkmark means Kickoff has installed it. If a checked workflow is hidden in Finder, open **Finder Extension Settings…** from the same menu and enable the action under **Finder** in System Settings.
+
+The installer and the prebuilt app set up all four actions by default. Kickoff remembers the actions you remove across updates. Recognized earlier workflows are backed up under `~/Library/Application Support/dev.kickoff.launcher/Finder Quick Action Backups`. Other workflows with the same names appear as **Installed Outside Kickoff**.
 
 ## Temp folder cleanup
 
@@ -59,10 +70,10 @@ Requirements are macOS 13 or later and the Xcode Command Line Tools (run `xcode-
 ```bash
 git clone https://github.com/QingyaoAi/Kickoff.git
 cd Kickoff
-./install.sh     # build and install Kickoff, register the 05:00 cleanup, and set up the dsh plugin
+./install.sh     # install Kickoff, the Finder actions, the 05:00 cleanup, and the dsh plugin
 ```
 
-To update, pull and run `./install.sh` again. To remove everything, run `./uninstall.sh`. It deletes the app, the cleanup job, the settings and the dsh plugin, and keeps your task folders.
+To update, pull and run `./install.sh` again. To remove everything, run `./uninstall.sh`. It removes the app, Kickoff-managed Finder actions, the cleanup job, settings, and the dsh plugin. It keeps your task folders and workflow backups.
 
 To start the app at login, turn on **Launch at Login** in the menu.
 
